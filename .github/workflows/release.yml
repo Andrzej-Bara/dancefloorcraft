@@ -1,0 +1,22 @@
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create release for a new manifest version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --check main.js
+          VERSION=$(node -p "require('./manifest.json').version")
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists"
+          else
+            gh release create "$VERSION" main.js manifest.json --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+          fi
