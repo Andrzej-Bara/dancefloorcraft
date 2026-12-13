@@ -99,6 +99,52 @@ function tapButton(el, onBpm) {
   });
 }
 
+function parseTime(text) {
+  const m = String(text || '').trim().match(/^(?:(\d{1,2}):([0-5]\d)|(\d{1,4}))$/);
+  if (!m) return null;
+  const sec = m[3] !== undefined ? Number(m[3]) : Number(m[1]) * 60 + Number(m[2]);
+  return sec > 0 ? sec : null;
+}
+
+class EndModal extends Modal {
+  constructor(plugin, queue) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.queue = queue;
+  }
+  onOpen() { this.show(); }
+  show() {
+    const el = this.contentEl;
+    el.empty();
+    const item = this.queue[0];
+    if (!item) { this.close(); new Notice('Gotowe.'); return; }
+    let value = '';
+    el.createEl('h3', { text: item.tytul });
+    el.createEl('p', { text: [item.wykonawca, item.taniec].filter(Boolean).join(' · ') });
+    new Setting(el).addButton(b => b.setButtonText('Otwórz w Spotify').onClick(() => window.open(item.uri)));
+    new Setting(el).setName('Koniec utworu (m:ss)')
+      .setDesc('Np. moment drugiej blachy. Puste = czas domyślny.')
+      .addText(t => t.setPlaceholder('1:18').onChange(v => { value = v; }));
+    new Setting(el)
+      .addButton(b => b.setButtonText('Pomiń').onClick(() => { this.queue.shift(); this.show(); }))
+      .addButton(b => b.setButtonText('Zapisz').setCta().onClick(async () => {
+        if (this.busy) return;
+        const end = parseTime(value);
+        if (value.trim() && (end === null || end <= item.start_s)) { new Notice('Wpisz czas jako m:ss, np. 1:18.'); return; }
+        this.busy = true;
+        try {
+          await this.app.fileManager.processFrontMatter(item.file, fm => {
+            if (end === null) delete fm.czas_s; else fm.czas_s = end - item.start_s;
+          });
+          this.queue.shift();
+          this.show();
+        } catch (e) { new Notice('Błąd zapisu: ' + e.message); }
+        finally { this.busy = false; }
+      }));
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
 class ImportModal extends Modal {
   constructor(plugin) {
     super(plugin.app);
@@ -167,7 +213,7 @@ class AddTrackModal extends Modal {
   constructor(plugin) {
     super(plugin.app);
     this.plugin = plugin;
-    this.data = { link: '', taniec: DANCES[0], tytul: '', wykonawca: '', start_s: '0', czas_s: String(plugin.settings.czas_s), bpm: '', ocena: '' };
+    this.data = { link: '', taniec: DANCES[0], tytul: '', wykonawca: '', koniec: '', bpm: '', ocena: '' };
   }
   onOpen() {
     const el = this.contentEl;
@@ -186,8 +232,7 @@ class AddTrackModal extends Modal {
     let bpmInput;
     new Setting(el).setName('BPM (wymagane)').addText(t => { bpmInput = t; t.onChange(v => { this.data.bpm = v; }); });
     tapButton(el, bpm => { this.data.bpm = String(bpm); bpmInput.setValue(this.data.bpm); });
-    field('Start (s)', 'start_s');
-    field('Czas (s)', 'czas_s');
+    field('Koniec (m:ss), opcjonalnie', 'koniec', 'tylko gdy inny niż domyślny czas');
     field('Ocena 1–5', 'ocena');
     new Setting(el).addButton(b => b.setButtonText('Zapisz').setCta().onClick(async () => {
       if (this.saving) return;
@@ -223,7 +268,7 @@ class DanceFloorCraft extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
     this.addSettingTab(new DfcSettings(this));
-    this.app.workspace.onLayoutReady(() => this.run(() => this.ensureBase()));
+    this.app.workspace.onLayoutReady(() => this.run(async () => { await this.ensureBase(); await this.dropDefaultTimes(); }));
     this.addRibbonIcon('music', 'Dodaj utwór', () => new AddTrackModal(this).open());
     this.addCommand({ id: 'dodaj', name: 'Dodaj utwór', callback: () => new AddTrackModal(this).open() });
     this.addRibbonIcon('list-plus', 'Importuj playlistę', () => new ImportModal(this).open());
@@ -231,6 +276,16 @@ class DanceFloorCraft extends Plugin {
     this.addCommand({ id: 'bpm', name: 'Uzupełnij brakujące BPM', callback: () => this.run(async () => {
       const { tracks } = await this.readTracks();
       new BpmModal(this, tracks.filter(t => t.bpm === null)).open();
+    }) });
+    this.addCommand({ id: 'koniec-paso', name: 'Ustaw koniec paso doble', callback: () => this.run(async () => {
+      const { tracks } = await this.readTracks();
+      new EndModal(this, tracks.filter(t => t.taniec === 'paso doble' && !t.wlasny_koniec)).open();
+    }) });
+    this.addCommand({ id: 'koniec', name: 'Ustaw koniec otwartego utworu', callback: () => this.run(async () => {
+      const path = this.app.workspace.getActiveFile()?.path;
+      const track = (await this.readTracks()).tracks.find(t => t.file.path === path);
+      if (!track) { new Notice('Najpierw otwórz notatkę utworu.'); return; }
+      new EndModal(this, [track]).open();
     }) });
     this.addCommand({ id: 'login', name: 'Zaloguj do Spotify', callback: () => this.run(() => this.login()) });
     this.registerObsidianProtocolHandler('dancefloorcraft', params => this.run(() => this.finishLogin(params)));
@@ -330,7 +385,7 @@ class DanceFloorCraft extends Plugin {
       const link = track && track.type === 'track' && !track.is_local && parseLink('spotify:track:' + track.id);
       if (!link) { other++; continue; }
       if (known.has(link.uri)) { duplicate++; continue; }
-      await this.createNote(link, taniec, trackMeta(track), { czas_s: this.settings.czas_s });
+      await this.createNote(link, taniec, trackMeta(track), {});
       known.add(link.uri);
       added++;
     }
@@ -346,13 +401,28 @@ class DanceFloorCraft extends Plugin {
     const cover = /^https:\/\/[^\s()]+$/.test(meta.thumbnail_url || '') ? meta.thumbnail_url : null;
     const fm = { taniec, wykonawca: meta.wykonawca || '' };
     fm[link.typ] = link.typ === 'spotify' ? link.uri : link.url;
-    fm.start_s = extra.start_s ?? 0;
-    fm.czas_s = extra.czas_s;
+    if (extra.czas_s != null) fm.czas_s = extra.czas_s;
     if (extra.bpm != null) fm.bpm = extra.bpm;
     if (extra.ocena != null) fm.ocena = extra.ocena;
     if (cover) fm.okladka = cover;
     await this.app.vault.create(path, '---\n' + stringifyYaml(fm) + '---\n\n' + (cover ? '![okładka](' + cover + ')\n\n' : '') + '[Otwórz utwór](' + link.url + ')\n');
     return name;
+  }
+  // Wersje do 0.5 zapisywały w każdej notatce domyślne 0 i 90 s.
+  async dropDefaultTimes() {
+    if (this.settings.timesCleaned) return;
+    const prefix = this.settings.folder + '/';
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!file.path.startsWith(prefix)) continue;
+      const info = getFrontMatterInfo(await this.app.vault.read(file));
+      if (!info.exists || !/^(start_s: *0|czas_s: *90) *$/m.test(info.frontmatter)) continue;
+      await this.app.fileManager.processFrontMatter(file, fm => {
+        if (fm.start_s === 0) delete fm.start_s;
+        if (fm.czas_s === 90) delete fm.czas_s;
+      });
+    }
+    this.settings.timesCleaned = true;
+    await this.saveData(this.settings);
   }
   async readTracks() {
     const prefix = this.settings.folder + '/';
@@ -371,6 +441,7 @@ class DanceFloorCraft extends Plugin {
         file, tytul: file.basename, wykonawca: fm.wykonawca ?? '', bpm: fm.bpm ?? null, taniec: fm.taniec, typ: link.typ, uri: link.uri,
         start_s: toInt(fm.start_s ?? 0, 0, 0),
         czas_s: toInt(fm.czas_s ?? this.settings.czas_s, this.settings.czas_s, 1),
+        wlasny_koniec: toInt(fm.czas_s ?? '', null, 1) !== null,
       });
     }
     return { tracks, skipped };
@@ -383,6 +454,7 @@ class DanceFloorCraft extends Plugin {
     }
     const bpm = toInt(data.bpm, null, 1);
     if (bpm === null) { new Notice('Podaj lub wystukaj BPM.'); return false; }
+    if (String(data.koniec || '').trim() && parseTime(data.koniec) === null) { new Notice('Koniec wpisz jako m:ss, np. 1:18.'); return false; }
     const { tracks } = await this.readTracks();
     if (tracks.some(t => t.uri === link.uri && t.taniec === data.taniec)) {
       new Notice('Ten utwór jest już w bazie dla tego tańca.'); return false;
@@ -399,7 +471,7 @@ class DanceFloorCraft extends Plugin {
     if (!wykonawca) { new Notice('Wpisz wykonawcę albo zaloguj się do Spotify.'); return false; }
     const ocena = toInt(data.ocena, null, 1);
     const name = await this.createNote(link, data.taniec, { title, wykonawca, thumbnail_url: meta.thumbnail_url }, {
-      start_s: toInt(data.start_s, 0, 0), czas_s: toInt(data.czas_s, this.settings.czas_s, 1),
+      czas_s: parseTime(data.koniec),
       bpm, ocena: ocena === null ? null : Math.min(ocena, 5),
     });
     new Notice('Dodano: ' + name);
@@ -410,19 +482,23 @@ class DanceFloorCraft extends Plugin {
   }
   async exportTracks() {
     const { tracks, skipped } = await this.readTracks();
-    await this.writeJson('utwory.json', tracks.map(({ file, ...t }) => t));
+    await this.writeJson('utwory.json', tracks.map(({ file, wlasny_koniec, ...t }) => t));
     new Notice('utwory.json: ' + tracks.length + ' utworów' + (skipped.length ? ', pominięto ' + skipped.length + ' niepełnych notatek' : ''));
   }
   async exportFinal(key) {
     const [label, dances] = FINALS[key];
     const { tracks } = await this.readTracks();
     // Finał dla Taskera: tylko Spotify.
-    const { picked, missing } = drawFinal(tracks.filter(t => t.typ === 'spotify'), dances);
+    let pool = tracks.filter(t => t.typ === 'spotify');
+    // Paso doble: jeśli są utwory z ustawionym końcem, losuj tylko spośród nich.
+    if (pool.some(t => t.taniec === 'paso doble' && t.wlasny_koniec)) pool = pool.filter(t => t.taniec !== 'paso doble' || t.wlasny_koniec);
+    const { picked, missing } = drawFinal(pool, dances);
     if (missing.length) { new Notice('Brak utworów Spotify dla: ' + missing.join(', '), 8000); return; }
-    await this.writeJson('final.json', { final: label, przerwa_s: this.settings.przerwa_s, utwory: picked.map(({ file, ...t }) => t) });
-    new Notice('final.json gotowy: ' + label);
+    await this.writeJson('final.json', { final: label, przerwa_s: this.settings.przerwa_s, utwory: picked.map(({ file, wlasny_koniec, ...t }) => t) });
+    const noEnd = picked.some(t => t.taniec === 'paso doble' && !t.wlasny_koniec);
+    new Notice('final.json gotowy: ' + label + (noEnd ? '. Uwaga: paso doble nie ma ustawionego końca.' : ''), 8000);
   }
 }
 
 module.exports = DanceFloorCraft;
-module.exports.helpers = { parseLink, safeName, toInt, drawFinal, FINALS, parsePlaylist, tapTempo, challengeFor };
+module.exports.helpers = { parseLink, safeName, toInt, drawFinal, FINALS, parsePlaylist, tapTempo, challengeFor, parseTime };
